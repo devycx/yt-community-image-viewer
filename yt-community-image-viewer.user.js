@@ -3,7 +3,7 @@
 // @name:en      YouTube Mobile Community Image Viewer - Fullscreen Gallery
 // @name:zh-CN   YouTube 移动版社区图片全屏查看器
 // @namespace    https://github.com/devycx/yt-community-image-viewer
-// @version      4.6.3
+// @version      4.7.0
 // @description  Turn community-post images on m.youtube.com into a full-screen gallery: like, dislike and jump to comments from the thumb zone, expandable post captions, thumbnail strip, pinch and double-tap zoom, cross-post browsing, and a download path YouTube's SPA router cannot hijack.
 // @description:en  Turn community-post images on m.youtube.com into a full-screen gallery: like, dislike and jump to comments from the thumb zone, expandable post captions, thumbnail strip, pinch and double-tap zoom, cross-post browsing, and a download path YouTube's SPA router cannot hijack.
 // @description:zh-CN  把 m.youtube.com 社区帖图片变成全屏画廊：拇指区点赞/点踩/评论跳转、帖子文案展开、跨帖无限连播、底部缩略图轨、双指焦点缩放与双击放大、单击切换沉浸看图、安卓返回手势防误退，并修掉点下载被 SPA 路由劫持跳走的问题
@@ -36,7 +36,8 @@
             downloadStarted: 'Full-resolution download started',
             noVote: 'Could not find this post’s native like button',
             immersiveOn: 'Immersive view: tap to exit',
-            immersiveOff: 'Exited immersive view'
+            immersiveOff: 'Exited immersive view',
+            loadingMore: 'Loading more posts…'
         },
         'zh-CN': {
             allPosts: '跨帖',
@@ -54,7 +55,8 @@
             downloadStarted: '已触发原图下载',
             noVote: '未找到当前帖子的原生互动按钮',
             immersiveOn: '沉浸看图：单击切换',
-            immersiveOff: '已退出沉浸模式'
+            immersiveOff: '已退出沉浸模式',
+            loadingMore: '正在加载后续帖子…'
         }
     };
 
@@ -535,7 +537,11 @@
         const preloadedImgs = new WeakSet();       // 已经尝试预加载/解码的 <img>
         let captionAuthorSpan = null;
         let captionContentSpan = null;
-        const PRELOAD_RADIUS = 3;         // 预解码当前图前后各 3 张，横滑直接命中已解码位图
+        // 非对称预解码：往后 2 张够了，往前必须覆盖新追加的尾部图片（它们挂载时 currentIndex 还落后好几张）
+        const PRELOAD_BACK = 2;
+        const PRELOAD_AHEAD = 6;
+        let awaitingMore = false;         // 已滑到末尾、正在等下一批帖子
+        let isGestureActive = false;      // 手势进行中：MutationObserver 暂不处理，松手后统一补扫
 
         const getVw = () => window.innerWidth || document.documentElement.clientWidth;
         const getVh = () => window.innerHeight || document.documentElement.clientHeight;
@@ -998,6 +1004,7 @@
 
         crossPostBtn.addEventListener('click', () => {
             config.crossPost = !config.crossPost;
+            if (!config.crossPost) awaitingMore = false;
             crossPostBtn.classList.toggle('active', config.crossPost);
             saveConfig();
             showToast(config.crossPost ? t.crossOn : t.crossOff);
@@ -1128,9 +1135,8 @@
             } else {
                 img = document.createElement('img');
                 img.src = item.src;
-                // 前后 3 张提前 eager 加载，但 decoding 始终 async：
-                // 预解码交给下面的 img.decode()，绘制阶段绝不在主线程同步解码，否则横滑那一帧会掉帧
-                const isNearby = Math.abs(idx - currentIndex) <= PRELOAD_RADIUS;
+                // 往后 2 / 往前 6 张 eager 加载；新增尾部图片也能被 preloadImageWindow 覆盖到
+                const isNearby = idx >= currentIndex - PRELOAD_BACK && idx <= currentIndex + PRELOAD_AHEAD;
                 img.decoding = 'async';
                 img.loading = isNearby ? 'eager' : 'lazy';
             }
@@ -1217,6 +1223,7 @@
                 'ytm-backstage-post-renderer, ytm-post-multi-image-renderer, ytm-shared-post-renderer'
             ));
 
+            const beforeLen = galleryItems.length;
             let addedCount = 0;
 
             const tryAdd = (src, el, postEl) => {
@@ -1241,57 +1248,77 @@
                 updateThumbStripVisibility();
                 // 新追加的图片提前解码，滑到它们时不再有网络/解码等待
                 preloadImageWindow();
+
+                // 断档兜底：用户正卡在末尾等下一批，图一到就自动前进到第一张新图
+                if (awaitingMore) {
+                    awaitingMore = false;
+                    const firstNew = beforeLen;
+                    if (firstNew > currentIndex && firstNew < galleryItems.length) {
+                        const prevImg = galleryItems[currentIndex]?.slideImg;
+                        scale = 1; posX = 0; posY = 0; rotation = 0;
+                        applyImageTransform(prevImg, 0, 0, 1, false, false, 0);
+                        currentIndex = firstNew;
+                        applyTrackTransform(0, true);
+                        scheduleSlideSync(false);
+                    }
+                }
             }
 
             return addedCount;
         };
 
-        // 触发底层网页向下滚动以唤醒 YouTube 无限加载
+        // 触发底层网页向下滚动以唤醒 YouTube 无限加载；没拿到新帖就持续泵，而不是试几次就放弃
         const triggerUnderlyingInfiniteScroll = () => {
             if (!isViewerOpen || isClosing || !config.crossPost || isFetchingMore) return;
             isFetchingMore = true;
 
-            const continuationEl = document.querySelector(
-                'ytm-continuation-item-renderer, .continuation-item, c3-next-continuation'
-            );
-            if (continuationEl) {
-                scrollPageVerticallyToElement(continuationEl, 'end');
-            } else {
-                window.scrollTo({ top: document.documentElement.scrollHeight, left: 0, behavior: 'instant' });
-            }
+            let nudgeCount = 0;
+            const nudge = () => {
+                nudgeCount++;
+                const continuationEl = document.querySelector(
+                    'ytm-continuation-item-renderer, .continuation-item, c3-next-continuation'
+                );
+                if (continuationEl) {
+                    scrollPageVerticallyToElement(continuationEl, nudgeCount === 1 ? 'end' : 'center');
+                } else {
+                    window.scrollTo({ top: document.documentElement.scrollHeight, left: 0, behavior: 'instant' });
+                }
+                window.dispatchEvent(new Event('scroll'));
+            };
 
-            window.dispatchEvent(new Event('scroll'));
-
-            // 更短的分级重试：一旦有新帖图片入列就立刻收工，不再空等满 2 秒
-            [150, 450, 900].forEach((delay, idx) => {
-                setTimeout(() => {
-                    if (!isViewerOpen || isClosing || !config.crossPost) {
-                        isFetchingMore = false;
-                        return;
-                    }
-                    // MutationObserver 可能已经把新帖追加好了，先收一次
-                    if (appendNewDiscoveredItems() > 0) {
-                        isFetchingMore = false;
-                        return;
-                    }
-                    const allPosts = document.querySelectorAll('ytm-backstage-post-renderer');
-                    if (allPosts.length > 0) {
-                        const lastPost = allPosts[allPosts.length - 1];
-                        scrollPageVerticallyToElement(lastPost, 'center');
-                        window.dispatchEvent(new Event('scroll'));
-                    }
-                    if (appendNewDiscoveredItems() > 0 || idx === 2) {
-                        isFetchingMore = false;
-                    }
-                }, delay);
-            });
+            const delays = [180, 320, 500, 700, 900, 1200];
+            let attempt = 0;
+            const step = () => {
+                if (!isViewerOpen || isClosing || !config.crossPost) {
+                    isFetchingMore = false;
+                    return;
+                }
+                // MutationObserver 可能已经把新帖追加好了，先收一次
+                if (appendNewDiscoveredItems() > 0) {
+                    isFetchingMore = false;
+                    return;
+                }
+                nudge();
+                if (appendNewDiscoveredItems() > 0) {
+                    isFetchingMore = false;
+                    return;
+                }
+                attempt++;
+                if (attempt >= delays.length) {
+                    isFetchingMore = false;
+                    return;
+                }
+                setTimeout(step, delays[attempt]);
+            };
+            nudge();
+            setTimeout(step, delays[0]);
         };
 
         // 启动/停止底层 DOM 变动观察器
         const startDomObserver = () => {
             stopDomObserver();
             domObserver = new MutationObserver(() => {
-                if (!isViewerOpen || isClosing || !config.crossPost) return;
+                if (!isViewerOpen || isClosing || !config.crossPost || isGestureActive) return;
                 clearTimeout(observerDebounceTimer);
                 observerDebounceTimer = setTimeout(() => {
                     appendNewDiscoveredItems();
@@ -1316,8 +1343,8 @@
         // 预解码当前图前后若干张：横滑时直接命中已解码位图，消除"下一张还没准备好"的等待
         const preloadImageWindow = () => {
             if (!isViewerOpen) return;
-            const from = Math.max(0, currentIndex - PRELOAD_RADIUS);
-            const to = Math.min(galleryItems.length - 1, currentIndex + PRELOAD_RADIUS);
+            const from = Math.max(0, currentIndex - PRELOAD_BACK);
+            const to = Math.min(galleryItems.length - 1, currentIndex + PRELOAD_AHEAD);
             for (let i = from; i <= to; i++) {
                 const img = galleryItems[i]?.slideImg;
                 if (!img || preloadedImgs.has(img)) continue;
@@ -1374,9 +1401,9 @@
 
             // 仅在已经进入画廊后横滑切换图片时，才同步底层页面位置或触发触底加载
             if (!isInitialOpen) {
-                // 提前 4 张就开始预取，滑到末尾时新帖已经就位；
+                // 提前 8 张就开始预取：一次网络往返通常比 3 次横滑慢，跑道必须留够
                 // 丢到下一个任务，避免底层页面滚动阻塞横滑动画的首帧
-                if (config.crossPost && currentIndex >= Math.max(0, galleryItems.length - 4)) {
+                if (config.crossPost && currentIndex >= Math.max(0, galleryItems.length - 8)) {
                     setTimeout(() => triggerUnderlyingInfiniteScroll(), 0);
                 } else {
                     const activeItem = galleryItems[currentIndex];
@@ -1502,6 +1529,13 @@
             rebuildTrackAndThumbs(items, startIndex, true);
             startDomObserver();
 
+            // C：开图动画结束后先在后台拉一批帖子，滑到尾部时新图早已就位
+            if (config.crossPost) {
+                setTimeout(() => {
+                    if (isViewerOpen && !isClosing && config.crossPost) triggerUnderlyingInfiniteScroll();
+                }, 420);
+            }
+
             const activeItem = galleryItems[currentIndex];
             const activeImg = activeItem?.slideImg;
             const { dx, dy, s } = computeMorphDelta(activeItem, initialClickedRect);
@@ -1537,6 +1571,8 @@
                 clearTimeout(pendingSlideSync);
                 pendingSlideSync = null;
             }
+            awaitingMore = false;
+            isGestureActive = false;
             actionSyncTimers.forEach(t => clearTimeout(t));
             stopDomObserver();
 
@@ -1600,10 +1636,10 @@
             e.stopPropagation();
             if (isClosing) return;
 
-            // 手势期间缓存视口 + 暂停底层 DOM 观察，避免 touchmove 读布局或被 MutationObserver 打断
+            // 手势期间缓存视口；观察器不销毁，只在回调里跳过，松手后立刻补扫
             gestureVw = getVw();
             gestureVh = getVh();
-            stopDomObserver();
+            isGestureActive = true;
 
             hasMoved = false;
             longPressTriggered = false;
@@ -1728,13 +1764,11 @@
         overlay.addEventListener('touchend', (e) => {
             e.stopPropagation();
             clearTimeout(longPressTimer);
-            // 手势结束后再恢复底层观察，避开动画帧；触底加载本身有显式回调，不会漏帖
+            // 松手立刻恢复观察，并补扫手势期间到达的新帖；补扫丢到下一帧外，不占动画首帧
+            isGestureActive = false;
             setTimeout(() => {
-                if (isViewerOpen && !isClosing && config.crossPost) {
-                    appendNewDiscoveredItems(); // 补回手势期间被暂停时漏掉的追加
-                    startDomObserver();
-                }
-            }, 240);
+                if (isViewerOpen && !isClosing && config.crossPost) appendNewDiscoveredItems();
+            }, 0);
             if (isClosing) return;
 
             if (longPressTriggered) {
@@ -1789,10 +1823,17 @@
                 } else if ((movedX > distThreshold || isFastFlickRight) && currentIndex > 0) {
                     currentIndex--;
                 } else if ((movedX < -distThreshold || isFastFlickLeft) && currentIndex === galleryItems.length - 1 && config.crossPost) {
-                    triggerUnderlyingInfiniteScroll();
+                    awaitingMore = true;
+                    // 末尾加载的 toast 和底层滚动也丢到帧外，别占回弹动画首帧
+                    setTimeout(() => {
+                        if (!isViewerOpen || isClosing || !config.crossPost) return;
+                        showToast(t.loadingMore, 1800);
+                        triggerUnderlyingInfiniteScroll();
+                    }, 0);
                 }
 
                 if (currentIndex !== prevIdx) {
+                    awaitingMore = false;
                     const prevSlideImg = galleryItems[prevIdx]?.slideImg;
                     scale = 1; posX = 0; posY = 0; rotation = 0;
                     applyImageTransform(prevSlideImg, 0, 0, 1, false, false, 0);

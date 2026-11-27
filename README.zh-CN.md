@@ -9,7 +9,7 @@
 - 安装：[Greasy Fork](https://greasyfork.org/zh-CN/scripts/605153)
 - 源码：[GitHub](https://github.com/devycx/yt-community-image-viewer) · [直接安装 .user.js](https://raw.githubusercontent.com/devycx/yt-community-image-viewer/main/yt-community-image-viewer.user.js)
 - 适用范围：`*://m.youtube.com/*`
-- 版本：4.6.3
+- 版本：4.7.0
 - 界面语言：English / 简体中文（跟随设备或浏览器语言）
 - 长文说明：[为什么写到一千多行、下载防跳转的三层修法](https://ycxdev.com/posts/m-youtube-community-image-gallery/)
 
@@ -43,7 +43,7 @@
 
 - **拇指区操作栏**：点赞（带点赞数）、点踩、评论跳转和旋转都放在底部拇指自然落点。点赞/点踩先乐观更新胶囊，再点 YouTube 原生按钮，随后分阶段回读 DOM 的真实状态。
 - **作者与文案预览**：当前帖子的 `@作者` 和正文显示在缩略图轨上方；点一下文案条展开全文，再点收起。
-- **跨帖无限连播**：默认把页面上所有社区帖的图片收进同一个画廊。距末尾还有 4 张时就开始驱动底层页面滚到 `ytm-continuation-item-renderer`，触发 YouTube 自己的无限加载；新帖图片由 `MutationObserver` 增量追加，不重建已有节点。
+- **跨帖无限连播**：默认把页面上所有社区帖的图片收进同一个画廊。距末尾还有 8 张时就开始驱动底层页面滚到 `ytm-continuation-item-renderer` 触发 YouTube 无限加载，没拿到新帖会持续 nudge 而不是试几次就放弃；开图后还会在后台预热一批。新帖图片由 `MutationObserver` 增量追加，不重建已有节点。
 - **底部缩略图轨**：当前图片高亮并自动滚到中间；顶栏「画廊」开关可隐藏。
 - **零闪变开合**：打开时克隆信息流里已经解码好的 `<img>`，按被点缩略图与全屏尺寸算 FLIP 矩阵，从缩略图位置展开到屏幕中央；关闭反向缩回。原图已滚出视口时，先把底层页面滚回帖子位置。
 - **原图下载**：`ggpht` / `googleusercontent` 的地址重写成 `=s0` 拿最大分辨率，长按或点顶栏「⬇ 原图」都能存。
@@ -64,7 +64,7 @@ YouTube 的全局点击路由会接管带 `download` 属性或 `blob:` 地址的
 - **FLIP 几何**：打开时按被点缩略图与全屏渲染尺寸算出 `dx / dy / scale`，先把大图放到缩略图位置再动画到中心；关闭时如果原图已滚出视口，先把底层页面滚回帖子位置，再缩回去。
 - **手势状态机**：`pinch` / `pan` / `horizontal-gallery` / `vertical-dismiss` 四种模式，按首次移动的方向和当前缩放决定，避免横滑翻页和纵滑关闭打架。单指按下先保持 `none`，移动超过 8px 才判定方向，双击不会被平移逻辑吃掉。
 - **合成层**：轨道和图片常驻 `translate3d`、`will-change`、`backface-visibility: hidden`，动画期间不触发布局。
-- **横滑提速**：当前图及前后各 3 张升级成 `loading=eager` 并调用 `img.decode()` 后台预解码，`decoding` 保持 `async`，绘制阶段绝不在主线程同步解码；松手时同步只做合成层 `transform`，HUD 同步、相邻图预解码、底层页面滚动和触底加载全部丢到帧外异步执行。视口尺寸整段手势只读一次，未变化的 `transition` 不再每个 `touchmove` 重写；新帖在倒数第 4 张就开始预取（原来是第 2 张），拿到新图立刻收工；缩略图高亮、HUD 文案和帖子按钮引用缓存复用；底层 DOM 观察器在手势期间暂停、结束后恢复。
+- **横滑提速**：预解码窗口改成非对称——往后 2 张、往前 6 张，因为新追加的尾部图片挂载时游标还落后好几张；这些图统一 `loading=eager` + `img.decode()`，`decoding` 保持 `async`，绘制阶段绝不在主线程同步解码。松手时同步只做合成层 `transform`，HUD 同步、相邻图预解码、底层页面滚动和触底加载全部丢到帧外异步执行；视口尺寸整段手势只读一次，未变化的 `transition` 不再每个 `touchmove` 重写。新帖在倒数第 8 张就开始预取（原来是第 4 张），开图后还会后台预热一批，没拿到新帖会持续 nudge；万一还是滑到末尾，会提示「正在加载后续帖子…」，图到了自动前进到第一张新图。缩略图高亮、HUD 文案和帖子按钮引用缓存复用；DOM 观察器在手势期间跳过记录，松手立刻补扫。
 - **事件隔离**：顶栏、文案条、缩略图轨和操作栏上的触摸事件全部 `stopPropagation`，不会穿透到手势层或底层页面。
 - **Trusted Types 兼容**：图标用 `createElementNS` 构建而不是 `innerHTML`，即使用户脚本管理器把代码注入页面上下文，也不会被 YouTube 的 Trusted Types 策略拦掉。
 - **图片去重**：`ggpht` / `googleusercontent` 地址会剥掉尺寸和裁剪后缀（如 `=s640-c-...`）再当主键，懒加载换分辨率时不会把同一张图重复加进画廊。
