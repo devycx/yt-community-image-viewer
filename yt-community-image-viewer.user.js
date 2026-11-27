@@ -3,7 +3,7 @@
 // @name:en      YouTube Mobile Community Image Viewer - Fullscreen Gallery
 // @name:zh-CN   YouTube 移动版社区图片全屏查看器
 // @namespace    https://github.com/devycx/yt-community-image-viewer
-// @version      4.6.2
+// @version      4.6.3
 // @description  Turn community-post images on m.youtube.com into a full-screen gallery: like, dislike and jump to comments from the thumb zone, expandable post captions, thumbnail strip, pinch and double-tap zoom, cross-post browsing, and a download path YouTube's SPA router cannot hijack.
 // @description:en  Turn community-post images on m.youtube.com into a full-screen gallery: like, dislike and jump to comments from the thumb zone, expandable post captions, thumbnail strip, pinch and double-tap zoom, cross-post browsing, and a download path YouTube's SPA router cannot hijack.
 // @description:zh-CN  把 m.youtube.com 社区帖图片变成全屏画廊：拇指区点赞/点踩/评论跳转、帖子文案展开、跨帖无限连播、底部缩略图轨、双指焦点缩放与双击放大、单击切换沉浸看图、安卓返回手势防误退，并修掉点下载被 SPA 路由劫持跳走的问题
@@ -517,6 +517,8 @@
         let pinchMidX = 0, pinchMidY = 0;
         let lastMoveX = 0, lastMoveTime = 0, velocityX = 0;
         let initialPinchDist = 0;
+        let gestureVw = 0, gestureVh = 0;   // 手势期间缓存视口尺寸，避免每个 touchmove 都读布局
+        let pendingSlideSync = null;        // 切图后的 HUD/预取同步任务，放到帧外执行
         let hasMoved = false;
         let lastTapTime = 0;
         let lastTapX = 0, lastTapY = 0;
@@ -1028,32 +1030,35 @@
             };
         };
 
-        const applyTrackTransform = (dx = 0, withTransition = false) => {
-            const vw = getVw();
-            sliderTrack.style.transition = withTransition
+        // vwOverride：手势期间复用 touchstart 缓存的视口宽度，避免每个 touchmove 读布局
+        const applyTrackTransform = (dx = 0, withTransition = false, vwOverride = null) => {
+            const vw = vwOverride || getVw();
+            const transition = withTransition
                 ? 'transform 0.17s cubic-bezier(0.18, 0.89, 0.32, 1)'
                 : 'none';
+            // 只在值变化时写，避免每个 touchmove 都让样式失效
+            if (sliderTrack.style.transition !== transition) sliderTrack.style.transition = transition;
             trackOffsetX = -currentIndex * vw + dx;
             sliderTrack.style.transform = `translate3d(${trackOffsetX}px, 0, 0)`;
         };
 
         const applyImageTransform = (imgEl, x, y, s, withTransition = false, fadeOut = false, customRot = rotation) => {
             if (!imgEl) return;
-            if (withTransition) {
-                imgEl.style.transition = fadeOut
+            const transition = withTransition
+                ? (fadeOut
                     ? 'transform 0.22s cubic-bezier(0.2, 0.85, 0.3, 1), opacity 0.18s ease 0.03s'
-                    : 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.15s ease';
-            } else {
-                imgEl.style.transition = 'none';
-            }
+                    : 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.15s ease')
+                : 'none';
+            if (imgEl.style.transition !== transition) imgEl.style.transition = transition;
             imgEl.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${s}) rotate(${customRot}deg)`;
             imgEl.style.opacity = fadeOut ? '0' : '1';
         };
 
         const setBackdropOpacity = (val, withTransition = false) => {
-            backdrop.style.transition = withTransition
+            const transition = withTransition
                 ? 'opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1)'
                 : 'none';
+            if (backdrop.style.transition !== transition) backdrop.style.transition = transition;
             backdrop.style.opacity = String(Math.max(0, Math.min(1, val)));
         };
 
@@ -1123,9 +1128,10 @@
             } else {
                 img = document.createElement('img');
                 img.src = item.src;
-                // 开局就把前后 3 张设为 eager/sync，横滑时不必等网络回包 + 异步解码
+                // 前后 3 张提前 eager 加载，但 decoding 始终 async：
+                // 预解码交给下面的 img.decode()，绘制阶段绝不在主线程同步解码，否则横滑那一帧会掉帧
                 const isNearby = Math.abs(idx - currentIndex) <= PRELOAD_RADIUS;
-                img.decoding = isNearby ? 'sync' : 'async';
+                img.decoding = 'async';
                 img.loading = isNearby ? 'eager' : 'lazy';
             }
 
@@ -1171,7 +1177,7 @@
 
                 currentIndex = idx;
                 applyTrackTransform(0, true);
-                syncActiveSlideState(false);
+                scheduleSlideSync(false);
             });
 
             item.thumbEl = thumb;
@@ -1317,7 +1323,7 @@
                 if (!img || preloadedImgs.has(img)) continue;
                 preloadedImgs.add(img);
                 if (img.loading === 'lazy') img.loading = 'eager';
-                if (img.decoding === 'async') img.decoding = 'sync';
+                // 不碰 decoding：保持 async，解码全部交给 decode() 在后台完成
                 try {
                     const p = img.decode();
                     if (p && typeof p.catch === 'function') p.catch(() => {});
@@ -1384,6 +1390,20 @@
                     }
                 }
             }
+        };
+
+        // 切图后的 HUD 同步、相邻图预解码、底层页面滚动一律丢到帧外：
+        // touchend 只做 GPU 合成层的 transform，保证滑动动画首帧不被同步 DOM 工作卡住
+        const scheduleSlideSync = (isInitialOpen = false) => {
+            if (isInitialOpen) {
+                syncActiveSlideState(true);
+                return;
+            }
+            if (pendingSlideSync) clearTimeout(pendingSlideSync);
+            pendingSlideSync = setTimeout(() => {
+                pendingSlideSync = null;
+                if (isViewerOpen && !isClosing) syncActiveSlideState(false);
+            }, 0);
         };
 
         const rebuildTrackAndThumbs = (items, activeIdx, isInitialOpen = false) => {
@@ -1513,6 +1533,10 @@
             isImmersive = false;
             clearTimeout(singleTapTimer);
             clearTimeout(longPressTimer);
+            if (pendingSlideSync) {
+                clearTimeout(pendingSlideSync);
+                pendingSlideSync = null;
+            }
             actionSyncTimers.forEach(t => clearTimeout(t));
             stopDomObserver();
 
@@ -1576,6 +1600,11 @@
             e.stopPropagation();
             if (isClosing) return;
 
+            // 手势期间缓存视口 + 暂停底层 DOM 观察，避免 touchmove 读布局或被 MutationObserver 打断
+            gestureVw = getVw();
+            gestureVh = getVh();
+            stopDomObserver();
+
             hasMoved = false;
             longPressTriggered = false;
             velocityX = 0;
@@ -1625,8 +1654,8 @@
                 const mid = getMidpoint(e.touches[0], e.touches[1]);
                 const newScale = Math.min(Math.max(0.75, lastScale * (dist / Math.max(1, initialPinchDist))), 5);
 
-                const vw = getVw();
-                const vh = getVh();
+                const vw = gestureVw || getVw();
+                const vh = gestureVh || getVh();
                 const focalX = pinchMidX - vw / 2;
                 const focalY = pinchMidY - vh / 2;
                 const scaleRatio = newScale / Math.max(0.1, lastScale);
@@ -1682,7 +1711,7 @@
                     if ((currentIndex === 0 && effectiveDx > 0) || (currentIndex === galleryItems.length - 1 && effectiveDx < 0)) {
                         effectiveDx *= 0.28;
                     }
-                    applyTrackTransform(effectiveDx, false);
+                    applyTrackTransform(effectiveDx, false, gestureVw || getVw());
                 } else if (gestureMode === 'vertical-dismiss') {
                     posX = dx * 0.5;
                     posY = dy;
@@ -1699,6 +1728,13 @@
         overlay.addEventListener('touchend', (e) => {
             e.stopPropagation();
             clearTimeout(longPressTimer);
+            // 手势结束后再恢复底层观察，避开动画帧；触底加载本身有显式回调，不会漏帖
+            setTimeout(() => {
+                if (isViewerOpen && !isClosing && config.crossPost) {
+                    appendNewDiscoveredItems(); // 补回手势期间被暂停时漏掉的追加
+                    startDomObserver();
+                }
+            }, 240);
             if (isClosing) return;
 
             if (longPressTriggered) {
@@ -1763,7 +1799,8 @@
                 }
 
                 applyTrackTransform(0, true);
-                syncActiveSlideState(false);
+                // 只启动 CSS 合成层动画，HUD/预取/翻页加载全部异步执行
+                scheduleSlideSync(false);
                 gestureMode = 'none';
                 return;
             }

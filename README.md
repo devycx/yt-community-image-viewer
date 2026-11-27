@@ -9,7 +9,7 @@ Opening an image in an `m.youtube.com` community post gives you one lonely pictu
 - Install: [Greasy Fork](https://greasyfork.org/en/scripts/605153)
 - Source: [GitHub](https://github.com/devycx/yt-community-image-viewer) · [direct .user.js](https://raw.githubusercontent.com/devycx/yt-community-image-viewer/main/yt-community-image-viewer.user.js)
 - Works on: `*://m.youtube.com/*`
-- Version: 4.6.2
+- Version: 4.6.3
 - UI language: English / 简体中文 (follows the device or browser locale)
 - Design notes: [Why it takes 1,000+ lines, and the three-layer download fix](https://ycxdev.com/posts/m-youtube-community-image-gallery/)
 
@@ -64,7 +64,7 @@ If cross-origin `fetch` fails, it falls back to `window.open` in a new tab and n
 - **FLIP geometry**: on open, compute `dx / dy / scale` from the tapped thumbnail and the full-screen render size; place the large image at the thumbnail first, then animate it to the center. On close, if the thumbnail has scrolled out of view, scroll the underlying page back to the post first, then shrink.
 - **Gesture state machine**: `pinch` / `pan` / `horizontal-gallery` / `vertical-dismiss`; the mode is chosen from the first movement direction and current zoom, so horizontal paging and vertical dismissal do not fight. A single finger stays in `none` until it moves 8px, so a double tap is not eaten by the pan handler.
 - **Composited layers**: the track and images stay on `translate3d`, `will-change`, and `backface-visibility: hidden`, so animation does not trigger layout.
-- **Swipe latency**: the current image plus three on each side are upgraded to `loading=eager` / `decoding=sync` and run through `img.decode()`, so the next post is already decoded before you swipe to it. More posts start loading four images before the end (was two) and the loader stops as soon as new images arrive instead of waiting a fixed two seconds. Thumbnail highlighting, HUD text and post-button lookups are cached and updated in place instead of re-querying the DOM and rebuilding nodes on every swipe.
+- **Swipe latency**: the current image plus three on each side are upgraded to `loading=eager` and run through `img.decode()`; `decoding` stays `async` so painting never decodes on the main thread. On release, only the compositor-friendly `transform` is applied synchronously — HUD sync, neighbor pre-decoding, page anchor scrolling and infinite-load triggering all run in a deferred task. Viewport size is cached for the whole gesture and unchanged `transition` values are not rewritten on every `touchmove`. More posts start loading four images before the end (was two) and the loader stops as soon as new images arrive instead of waiting a fixed two seconds. Thumbnail highlighting, HUD text and post-button lookups are cached and updated in place. The DOM observer is paused during a gesture and resumed afterwards.
 - **Event isolation**: touch events on the top bar, caption, thumbnail strip and action bar call `stopPropagation`, so they do not reach the gesture layer or the page below.
 - **Trusted Types safe**: icons are built with `createElementNS` instead of `innerHTML`, so the script also works when a userscript manager injects it into the page context on YouTube's Trusted Types-protected pages.
 - **Image identity**: `ggpht` / `googleusercontent` URLs are normalized by stripping size and crop suffixes (`=s640-c-...`); the same image is not appended twice when YouTube swaps resolution URLs during lazy loading.

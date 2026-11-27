@@ -9,7 +9,7 @@
 - 安装：[Greasy Fork](https://greasyfork.org/zh-CN/scripts/605153)
 - 源码：[GitHub](https://github.com/devycx/yt-community-image-viewer) · [直接安装 .user.js](https://raw.githubusercontent.com/devycx/yt-community-image-viewer/main/yt-community-image-viewer.user.js)
 - 适用范围：`*://m.youtube.com/*`
-- 版本：4.6.2
+- 版本：4.6.3
 - 界面语言：English / 简体中文（跟随设备或浏览器语言）
 - 长文说明：[为什么写到一千多行、下载防跳转的三层修法](https://ycxdev.com/posts/m-youtube-community-image-gallery/)
 
@@ -64,7 +64,7 @@ YouTube 的全局点击路由会接管带 `download` 属性或 `blob:` 地址的
 - **FLIP 几何**：打开时按被点缩略图与全屏渲染尺寸算出 `dx / dy / scale`，先把大图放到缩略图位置再动画到中心；关闭时如果原图已滚出视口，先把底层页面滚回帖子位置，再缩回去。
 - **手势状态机**：`pinch` / `pan` / `horizontal-gallery` / `vertical-dismiss` 四种模式，按首次移动的方向和当前缩放决定，避免横滑翻页和纵滑关闭打架。单指按下先保持 `none`，移动超过 8px 才判定方向，双击不会被平移逻辑吃掉。
 - **合成层**：轨道和图片常驻 `translate3d`、`will-change`、`backface-visibility: hidden`，动画期间不触发布局。
-- **横滑提速**：当前图及前后各 3 张会升级成 `loading=eager` / `decoding=sync` 并调用 `img.decode()` 预解码，滑到下一张时直接命中已解码位图；新帖在倒数第 4 张就开始预取（原来是第 2 张），拿到新图立刻收工，不再空等 2 秒；缩略图高亮、HUD 文案和帖子按钮引用改为缓存复用，不再每张图都遍历整条缩略图轨、重建 SVG 节点和重复查询 DOM。
+- **横滑提速**：当前图及前后各 3 张升级成 `loading=eager` 并调用 `img.decode()` 后台预解码，`decoding` 保持 `async`，绘制阶段绝不在主线程同步解码；松手时同步只做合成层 `transform`，HUD 同步、相邻图预解码、底层页面滚动和触底加载全部丢到帧外异步执行。视口尺寸整段手势只读一次，未变化的 `transition` 不再每个 `touchmove` 重写；新帖在倒数第 4 张就开始预取（原来是第 2 张），拿到新图立刻收工；缩略图高亮、HUD 文案和帖子按钮引用缓存复用；底层 DOM 观察器在手势期间暂停、结束后恢复。
 - **事件隔离**：顶栏、文案条、缩略图轨和操作栏上的触摸事件全部 `stopPropagation`，不会穿透到手势层或底层页面。
 - **Trusted Types 兼容**：图标用 `createElementNS` 构建而不是 `innerHTML`，即使用户脚本管理器把代码注入页面上下文，也不会被 YouTube 的 Trusted Types 策略拦掉。
 - **图片去重**：`ggpht` / `googleusercontent` 地址会剥掉尺寸和裁剪后缀（如 `=s640-c-...`）再当主键，懒加载换分辨率时不会把同一张图重复加进画廊。
