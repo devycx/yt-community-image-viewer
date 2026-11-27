@@ -3,7 +3,7 @@
 // @name:en      YouTube Mobile Community Image Viewer - Fullscreen Gallery
 // @name:zh-CN   YouTube 移动版社区图片全屏查看器
 // @namespace    https://github.com/devycx/yt-community-image-viewer
-// @version      4.6.1
+// @version      4.6.2
 // @description  Turn community-post images on m.youtube.com into a full-screen gallery: like, dislike and jump to comments from the thumb zone, expandable post captions, thumbnail strip, pinch and double-tap zoom, cross-post browsing, and a download path YouTube's SPA router cannot hijack.
 // @description:en  Turn community-post images on m.youtube.com into a full-screen gallery: like, dislike and jump to comments from the thumb zone, expandable post captions, thumbnail strip, pinch and double-tap zoom, cross-post browsing, and a download path YouTube's SPA router cannot hijack.
 // @description:zh-CN  把 m.youtube.com 社区帖图片变成全屏画廊：拇指区点赞/点踩/评论跳转、帖子文案展开、跨帖无限连播、底部缩略图轨、双指焦点缩放与双击放大、单击切换沉浸看图、安卓返回手势防误退，并修掉点下载被 SPA 路由劫持跳走的问题
@@ -244,14 +244,28 @@
             return svg;
         };
 
-        const setPillContent = (pill, pathData, label) => {
+        // 复用胶囊内部节点：只改 path 的 d 和文字，不再每次 swipe 都 createElementNS + replaceChildren
+        const ensurePillParts = (pill) => {
+            if (pill._pathEl && pill._pathEl.isConnected) return pill._pathEl;
+            const svg = createIcon('');
             const labelEl = document.createElement('span');
-            labelEl.textContent = label;
-            pill.replaceChildren(createIcon(pathData), labelEl);
+            pill.replaceChildren(svg, labelEl);
+            pill._pathEl = svg.firstChild;
+            pill._labelEl = labelEl;
+            return pill._pathEl;
+        };
+
+        const setPillContent = (pill, pathData, label) => {
+            const path = ensurePillParts(pill);
+            path.setAttribute('d', pathData);
+            pill._labelEl.style.display = '';
+            if (pill._labelEl.textContent !== label) pill._labelEl.textContent = label;
         };
 
         const setPillIcon = (pill, pathData) => {
-            pill.replaceChildren(createIcon(pathData));
+            const path = ensurePillParts(pill);
+            path.setAttribute('d', pathData);
+            pill._labelEl.style.display = 'none';
         };
 
         // 3. 构建常驻 GPU 合成层全屏容器
@@ -512,6 +526,15 @@
         let toastTimer = null;
         let isImmersive = false; // 沉浸看图模式
 
+        // 性能状态：横滑切图热路径上避免重复查询 DOM / 重建节点 / 强制同步布局
+        let lastActiveThumbIdx = -1;      // 上一次高亮的缩略图下标，只需更新新旧两张
+        const interactionDomCache = new WeakMap(); // postRoot -> { likeBtn, dislikeBtn, commentBtn }
+        const captionCache = new WeakMap();        // postRoot -> { author, text }
+        const preloadedImgs = new WeakSet();       // 已经尝试预加载/解码的 <img>
+        let captionAuthorSpan = null;
+        let captionContentSpan = null;
+        const PRELOAD_RADIUS = 3;         // 预解码当前图前后各 3 张，横滑直接命中已解码位图
+
         const getVw = () => window.innerWidth || document.documentElement.clientWidth;
         const getVh = () => window.innerHeight || document.documentElement.clientHeight;
         const getActiveImg = () => galleryItems[currentIndex]?.slideImg || null;
@@ -648,6 +671,23 @@
             return { likeBtn, dislikeBtn, commentBtn };
         };
 
+        // 同一个帖子的按钮节点基本稳定，缓存引用；按钮被 YouTube 换掉时自动重新解析
+        const getCachedInteractionDom = (postRoot) => {
+            if (!postRoot || typeof postRoot.querySelectorAll !== 'function') {
+                return { likeBtn: null, dislikeBtn: null, commentBtn: null };
+            }
+            let cached = interactionDomCache.get(postRoot);
+            const stale = !cached ||
+                (cached.likeBtn && !cached.likeBtn.isConnected) ||
+                (cached.dislikeBtn && !cached.dislikeBtn.isConnected) ||
+                (cached.commentBtn && !cached.commentBtn.isConnected);
+            if (stale) {
+                cached = extractPostInteractionDom(postRoot);
+                interactionDomCache.set(postRoot, cached);
+            }
+            return cached;
+        };
+
         const readButtonPressedState = (btn) => {
             if (!btn) return false;
             const aria = btn.getAttribute('aria-pressed');
@@ -734,11 +774,21 @@
             return { author, text };
         };
 
+        const getCachedCaption = (postRoot) => {
+            if (!postRoot) return { author: '', text: '' };
+            let cached = captionCache.get(postRoot);
+            if (!cached) {
+                cached = extractPostAuthorAndCaption(postRoot);
+                captionCache.set(postRoot, cached);
+            }
+            return cached;
+        };
+
         // 同步更新底部 HUD 的点赞、点踩、评论数与文案展示
         const syncPostHudState = (optimisticOverride = null) => {
             const activeItem = galleryItems[currentIndex];
             const postRoot = resolvePostContainer(activeItem);
-            const { likeBtn, dislikeBtn, commentBtn } = extractPostInteractionDom(postRoot);
+            const { likeBtn, dislikeBtn, commentBtn } = getCachedInteractionDom(postRoot);
 
             let isLiked = readButtonPressedState(likeBtn);
             let isDisliked = readButtonPressedState(dislikeBtn);
@@ -760,20 +810,19 @@
             setPillContent(commentBtnPill, ICONS.comment, commentCount || t.comments);
             commentBtnPill.style.display = commentBtn || postRoot ? 'inline-flex' : 'none';
 
-            // 同步帖子文案与作者
-            const { author, text } = extractPostAuthorAndCaption(postRoot);
+            // 同步帖子文案与作者：复用两个 span，避免每张图都 replaceChildren + 创建节点
+            const { author, text } = getCachedCaption(postRoot);
             if (config.showCaption && (author || text)) {
                 captionBox.style.display = 'block';
-                captionBox.replaceChildren();
-                if (author) {
-                    const authorSpan = document.createElement('span');
-                    authorSpan.className = 'yt-viewer-caption-author';
-                    authorSpan.textContent = `@${author}`;
-                    captionBox.appendChild(authorSpan);
+                if (!captionAuthorSpan || !captionAuthorSpan.isConnected) {
+                    captionAuthorSpan = document.createElement('span');
+                    captionAuthorSpan.className = 'yt-viewer-caption-author';
+                    captionContentSpan = document.createElement('span');
+                    captionBox.replaceChildren(captionAuthorSpan, captionContentSpan);
                 }
-                const contentSpan = document.createElement('span');
-                contentSpan.textContent = text || '';
-                captionBox.appendChild(contentSpan);
+                captionAuthorSpan.textContent = author ? `@${author}` : '';
+                captionAuthorSpan.style.display = author ? '' : 'none';
+                captionContentSpan.textContent = text || '';
             } else {
                 captionBox.style.display = 'none';
                 captionBox.classList.remove('expanded');
@@ -982,7 +1031,7 @@
         const applyTrackTransform = (dx = 0, withTransition = false) => {
             const vw = getVw();
             sliderTrack.style.transition = withTransition
-                ? 'transform 0.22s cubic-bezier(0.18, 0.89, 0.32, 1)'
+                ? 'transform 0.17s cubic-bezier(0.18, 0.89, 0.32, 1)'
                 : 'none';
             trackOffsetX = -currentIndex * vw + dx;
             sliderTrack.style.transform = `translate3d(${trackOffsetX}px, 0, 0)`;
@@ -1074,7 +1123,8 @@
             } else {
                 img = document.createElement('img');
                 img.src = item.src;
-                const isNearby = Math.abs(idx - currentIndex) <= 1;
+                // 开局就把前后 3 张设为 eager/sync，横滑时不必等网络回包 + 异步解码
+                const isNearby = Math.abs(idx - currentIndex) <= PRELOAD_RADIUS;
                 img.decoding = isNearby ? 'sync' : 'async';
                 img.loading = isNearby ? 'eager' : 'lazy';
             }
@@ -1183,6 +1233,8 @@
                 sliderTrack.style.width = `${galleryItems.length * vw}px`;
                 counter.textContent = `${currentIndex + 1} / ${galleryItems.length}`;
                 updateThumbStripVisibility();
+                // 新追加的图片提前解码，滑到它们时不再有网络/解码等待
+                preloadImageWindow();
             }
 
             return addedCount;
@@ -1204,9 +1256,15 @@
 
             window.dispatchEvent(new Event('scroll'));
 
-            [200, 600, 1200, 2000].forEach((delay, idx) => {
+            // 更短的分级重试：一旦有新帖图片入列就立刻收工，不再空等满 2 秒
+            [150, 450, 900].forEach((delay, idx) => {
                 setTimeout(() => {
                     if (!isViewerOpen || isClosing || !config.crossPost) {
+                        isFetchingMore = false;
+                        return;
+                    }
+                    // MutationObserver 可能已经把新帖追加好了，先收一次
+                    if (appendNewDiscoveredItems() > 0) {
                         isFetchingMore = false;
                         return;
                     }
@@ -1216,10 +1274,7 @@
                         scrollPageVerticallyToElement(lastPost, 'center');
                         window.dispatchEvent(new Event('scroll'));
                     }
-
-                    appendNewDiscoveredItems();
-
-                    if (idx === 3) {
+                    if (appendNewDiscoveredItems() > 0 || idx === 2) {
                         isFetchingMore = false;
                     }
                 }, delay);
@@ -1252,34 +1307,71 @@
             }
         };
 
+        // 预解码当前图前后若干张：横滑时直接命中已解码位图，消除"下一张还没准备好"的等待
+        const preloadImageWindow = () => {
+            if (!isViewerOpen) return;
+            const from = Math.max(0, currentIndex - PRELOAD_RADIUS);
+            const to = Math.min(galleryItems.length - 1, currentIndex + PRELOAD_RADIUS);
+            for (let i = from; i <= to; i++) {
+                const img = galleryItems[i]?.slideImg;
+                if (!img || preloadedImgs.has(img)) continue;
+                preloadedImgs.add(img);
+                if (img.loading === 'lazy') img.loading = 'eager';
+                if (img.decoding === 'async') img.decoding = 'sync';
+                try {
+                    const p = img.decode();
+                    if (p && typeof p.catch === 'function') p.catch(() => {});
+                } catch (e) {}
+            }
+        };
+
         // 12. 同步当前选中图片状态与刷新帖子互动栏
         // 注意：isInitialOpen 为 true 时严禁触发任何底层页面滚动或提前触底加载，防止点开瞬间底层页面跳动与 FLIP 坐标偏移！
         const syncActiveSlideState = (isInitialOpen = false) => {
             counter.textContent = `${currentIndex + 1} / ${galleryItems.length}`;
             captionBox.classList.remove('expanded');
 
-            galleryItems.forEach((item, idx) => {
-                if (!item.thumbEl) return;
-                const isActive = idx === currentIndex;
-                item.thumbEl.style.border = isActive ? '2px solid #fff' : '1px solid rgba(255,255,255,0.25)';
-                item.thumbEl.style.opacity = isActive ? '1' : '0.52';
-                item.thumbEl.style.transform = isActive ? 'scale(1.12)' : 'scale(1)';
-                if (isActive && config.showGalleryBar) {
-                    const targetLeft = item.thumbEl.offsetLeft - (thumbStrip.clientWidth - item.thumbEl.offsetWidth) / 2;
-                    thumbStrip.scrollTo({
-                        left: Math.max(0, targetLeft),
-                        behavior: isInitialOpen ? 'instant' : 'smooth'
-                    });
-                }
-            });
+            const showBar = config.showGalleryBar && galleryItems.length > 1;
+            const activeThumb = galleryItems[currentIndex]?.thumbEl;
+            const prevThumb = lastActiveThumbIdx >= 0 && lastActiveThumbIdx !== currentIndex
+                ? galleryItems[lastActiveThumbIdx]?.thumbEl
+                : null;
 
-            // 同步当前帖子的点赞/点赞数/点踩/评论与文案
+            // 先把所有布局读取凑在一起，再统一写样式，避免"写一行读一行"触发强制同步布局
+            let targetLeft = null;
+            if (showBar && activeThumb) {
+                targetLeft = activeThumb.offsetLeft - (thumbStrip.clientWidth - activeThumb.offsetWidth) / 2;
+            }
+
+            if (prevThumb && prevThumb !== activeThumb) {
+                prevThumb.style.border = '1px solid rgba(255,255,255,0.25)';
+                prevThumb.style.opacity = '0.52';
+                prevThumb.style.transform = 'scale(1)';
+            }
+            if (activeThumb) {
+                activeThumb.style.border = '2px solid #fff';
+                activeThumb.style.opacity = '1';
+                activeThumb.style.transform = 'scale(1.12)';
+            }
+            lastActiveThumbIdx = currentIndex;
+
+            if (targetLeft !== null) {
+                thumbStrip.scrollTo({
+                    left: Math.max(0, targetLeft),
+                    behavior: isInitialOpen ? 'instant' : 'smooth'
+                });
+            }
+
+            // 预解码相邻图片 + 同步当前帖子的点赞/点踩/评论与文案
+            preloadImageWindow();
             syncPostHudState();
 
             // 仅在已经进入画廊后横滑切换图片时，才同步底层页面位置或触发触底加载
             if (!isInitialOpen) {
-                if (config.crossPost && currentIndex >= Math.max(0, galleryItems.length - 2)) {
-                    triggerUnderlyingInfiniteScroll();
+                // 提前 4 张就开始预取，滑到末尾时新帖已经就位；
+                // 丢到下一个任务，避免底层页面滚动阻塞横滑动画的首帧
+                if (config.crossPost && currentIndex >= Math.max(0, galleryItems.length - 4)) {
+                    setTimeout(() => triggerUnderlyingInfiniteScroll(), 0);
                 } else {
                     const activeItem = galleryItems[currentIndex];
                     const anchor = activeItem?.el || activeItem?.postEl;
@@ -1302,6 +1394,7 @@
 
             sliderTrack.replaceChildren();
             thumbStrip.replaceChildren();
+            lastActiveThumbIdx = -1;
             sliderTrack.style.width = `${items.length * vw}px`;
 
             items.forEach((item, idx) => {
@@ -1453,6 +1546,7 @@
                 thumbStrip.replaceChildren();
                 galleryItems = [];
                 seenKeys.clear();
+                lastActiveThumbIdx = -1;
                 isViewerOpen = false;
                 isClosing = false;
                 isFetchingMore = false;
